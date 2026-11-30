@@ -2173,7 +2173,7 @@ dependencies = [
 
 [[package]]
 name = "yomichan_importer"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "better_default",
  "chrono",

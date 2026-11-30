@@ -410,7 +410,8 @@ fn extract_dict_zip<P: AsRef<std::path::Path>>(
 ) -> Result<std::path::PathBuf, ImportZipError> {
     let temp_dir_path = std::env::temp_dir().join(format!("yomichan_debug_unzip_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir_path).map_err(ImportZipError::Io)?;
-    eprintln!("Extracting to debug directory: {:?}", temp_dir_path);
+    #[cfg(feature = "trace")]
+    debug!("Extracting to debug directory: {:?}", temp_dir_path);
     let file = fs::File::open(zip_path).map_err(ImportZipError::Io)?;
 
     let archive = Archive::try_from(file).map_err(|e| ImportZipError::Any(e.into()))?;
@@ -440,7 +441,7 @@ fn extract_dict_zip<P: AsRef<std::path::Path>>(
         }
 
         let mut writer = fs::File::create(&out_path).map_err(ImportZipError::Io)?;
-        let size = entry.uncompressed_size();
+        let _size = entry.uncompressed_size();
 
         // Fix 3: tinyzip uses 'DeflateDecoder' (or similar) but usually provides
         // a reader that handles decompression automatically or via specific types.
@@ -451,13 +452,15 @@ fn extract_dict_zip<P: AsRef<std::path::Path>>(
             Compression::Deflated => {
                 let reader = entry.reader().map_err(|e| ImportZipError::Any(e.into()))?;
                 let mut decoder = flate2::read::DeflateDecoder::new(reader);
-                let copied = io::copy(&mut decoder, &mut writer).map_err(ImportZipError::Io)?;
-                eprintln!("Extracted {:?} ({} bytes)", out_path, copied);
+                let _copied = io::copy(&mut decoder, &mut writer).map_err(ImportZipError::Io)?;
+                #[cfg(feature = "trace")]
+                debug!("Extracted {:?} ({} bytes)", out_path, _copied);
             }
             Compression::Stored => {
                 let mut reader = entry.reader().map_err(|e| ImportZipError::Any(e.into()))?;
-                let copied = io::copy(&mut reader, &mut writer).map_err(ImportZipError::Io)?;
-                eprintln!("Extracted {:?} ({} bytes / expected {} bytes)", out_path, copied, size);
+                let _copied = io::copy(&mut reader, &mut writer).map_err(ImportZipError::Io)?;
+                #[cfg(feature = "trace")]
+                debug!("Extracted {:?} ({} bytes / expected {} bytes)", out_path, _copied, _size);
             }
             _ => return Err(ImportZipError::Any("Unsupported compression".into())),
         }
@@ -485,8 +488,9 @@ pub fn import_dictionary<P: AsRef<Path>>(path: P) -> Result<DatabaseDictionaryDa
         Ok(data)
     } else {
         let extracted_path = extract_dict_zip(path)?;
-        let data: DatabaseDictionaryData = prepare_dictionary(extracted_path)?;
-        Ok(data)
+        let res = prepare_dictionary(&extracted_path);
+        let _ = fs::remove_dir_all(&extracted_path);
+        res
     }
 }
 
