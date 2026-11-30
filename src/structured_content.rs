@@ -569,7 +569,15 @@ impl TermGlossaryContent {
                     buffer.push('"');
                 }
                 buffer.push('>');
-                if let Some(content) = &link.content {
+                let is_external =
+                    link.href.starts_with("http://") || link.href.starts_with("https://");
+                if is_external {
+                    buffer.push_str("<span>");
+                    if let Some(content) = &link.content {
+                        Self::render_content_match_type_html(content, buffer);
+                    }
+                    buffer.push_str("</span><span style=\"display:none;\"></span>");
+                } else if let Some(content) = &link.content {
                     Self::render_content_match_type_html(content, buffer);
                 }
                 buffer.push_str("</a>");
@@ -578,20 +586,20 @@ impl TermGlossaryContent {
                 let tag_str = styled.tag.as_html_str();
                 buffer.push('<');
                 buffer.push_str(tag_str);
-                if styled.open == Some(true) {
-                    buffer.push_str(" open");
+                push_data_attributes(buffer, &styled.data);
+                if let Some(lang) = &styled.lang {
+                    buffer.push_str(" lang=\"");
+                    push_escaped_html_attr(buffer, lang);
+                    buffer.push('"');
                 }
                 if let Some(title) = &styled.title {
                     buffer.push_str(" title=\"");
                     push_escaped_html_attr(buffer, title);
                     buffer.push('"');
                 }
-                if let Some(lang) = &styled.lang {
-                    buffer.push_str(" lang=\"");
-                    push_escaped_html_attr(buffer, lang);
-                    buffer.push('"');
+                if styled.open == Some(true) {
+                    buffer.push_str(" open=\"\"");
                 }
-                push_data_attributes(buffer, &styled.data);
                 if let Some(style) = &styled.style {
                     style.push_style_attr(buffer);
                 }
@@ -607,12 +615,12 @@ impl TermGlossaryContent {
                 let tag_str = unstyled.tag.as_html_str();
                 buffer.push('<');
                 buffer.push_str(tag_str);
+                push_data_attributes(buffer, &unstyled.data);
                 if let Some(lang) = &unstyled.lang {
                     buffer.push_str(" lang=\"");
                     push_escaped_html_attr(buffer, lang);
                     buffer.push('"');
                 }
-                push_data_attributes(buffer, &unstyled.data);
                 buffer.push('>');
                 if let Some(content) = &unstyled.content {
                     Self::render_content_match_type_html(content, buffer);
@@ -625,6 +633,7 @@ impl TermGlossaryContent {
                 let tag_str = table.tag.as_html_str();
                 buffer.push('<');
                 buffer.push_str(tag_str);
+                push_data_attributes(buffer, &table.data);
                 if let Some(col_span) = table.col_span {
                     use std::fmt::Write;
                     let _ = write!(buffer, " colspan=\"{}\"", col_span);
@@ -638,7 +647,6 @@ impl TermGlossaryContent {
                     push_escaped_html_attr(buffer, lang);
                     buffer.push('"');
                 }
-                push_data_attributes(buffer, &table.data);
                 if let Some(style) = &table.style {
                     style.push_style_attr(buffer);
                 }
@@ -3333,5 +3341,51 @@ mod tests {
         let group = TermGlossaryContentGroup::from(raw);
         assert_eq!(group.as_html(), "行1 &lt;test&gt; &amp; more<br>行2");
         assert_eq!(group.to_plain_text(), expected_plain);
+    }
+
+    #[test]
+    fn test_yomitan_attribute_order_and_external_link_wrapping() {
+        let raw_json = r#"{
+            "type": "structured-content",
+            "content": [
+                {
+                    "tag": "ol",
+                    "lang": "en",
+                    "data": { "content": "glosses" },
+                    "content": [
+                        {
+                            "tag": "li",
+                            "content": {
+                                "tag": "div",
+                                "content": {
+                                    "tag": "span",
+                                    "lang": "es",
+                                    "title": "reflexive verb",
+                                    "data": { "content": "tag", "category": "partOfSpeech" },
+                                    "content": "vr"
+                                }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "tag": "div",
+                    "data": { "content": "backlink" },
+                    "content": [
+                        { "tag": "a", "href": "https://en.wiktionary.org/wiki/calar#Spanish", "content": "Wiktionary" },
+                        " | ",
+                        { "tag": "a", "href": "?query=calar", "content": "Internal" }
+                    ]
+                }
+            ]
+        }"#;
+
+        let glossary_content: TermGlossaryContent = serde_json::from_str(raw_json).unwrap();
+        let group = TermGlossaryContentGroup::from(glossary_content);
+        assert_eq!(
+            group.as_html(),
+            "<ol data-sc-content=\"glosses\" lang=\"en\"><li><div><span data-sc-content=\"tag\" data-sc-category=\"partOfSpeech\" lang=\"es\" title=\"reflexive verb\">vr</span></div></li></ol>\
+             <div data-sc-content=\"backlink\"><a href=\"https://en.wiktionary.org/wiki/calar#Spanish\"><span>Wiktionary</span><span style=\"display:none;\"></span></a> | <a href=\"?query=calar\">Internal</a></div>"
+        );
     }
 }
