@@ -315,103 +315,89 @@ pub enum DatabaseMetaMatchType {
 }
 
 impl DatabaseMetaMatchType {
+    /// Parses a `kanji_meta_bank_*.json` buffer directly in memory with sequential deterministic IDs.
+    pub fn convert_kanji_meta_bytes(
+        mut json_bytes: Vec<u8>,
+        outpath: PathBuf,
+        dict_name: &str,
+        id_prefix: &str,
+        bank_idx: usize,
+    ) -> Result<Vec<DatabaseMetaFrequency>, DictionaryFileError> {
+        #[cfg(not(feature = "simd"))]
+        let entries: Vec<TermMeta> = serde_json::from_slice(&json_bytes).map_err(|reason| {
+            DictionaryFileError::File {
+                outpath,
+                reason: reason.to_string(),
+            }
+        })?;
+
+        #[cfg(feature = "simd")]
+        let entries: Vec<TermMeta> = {
+            let _ = &mut json_bytes;
+            simd_json::from_slice(&mut json_bytes).map_err(|err| DictionaryFileError::File {
+                outpath: outpath.clone(),
+                reason: err.to_string(),
+            })?
+        };
+
+        let metas = entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row_idx, entry)| match entry.data {
+                MetaDataMatchType::Frequency(data) => Some(DatabaseMetaFrequency {
+                    id: format!("{id_prefix}:km:{bank_idx}:{row_idx}"),
+                    freq_expression: entry.expression,
+                    mode: TermMetaModeType::Freq,
+                    data,
+                    dictionary: dict_name.to_owned(),
+                }),
+                _ => None,
+            })
+            .collect();
+        Ok(metas)
+    }
+
     pub fn convert_kanji_meta_file(
         outpath: PathBuf,
         dict_name: String,
     ) -> Result<Vec<DatabaseMetaFrequency>, DictionaryFileError> {
-        #[cfg(not(feature = "simd"))]
-        let mut entries: Vec<DatabaseMetaFrequency> = {
-            let file =
-                fs::File::open(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
-                    outpath: outpath.clone(),
-                    reason: reason.to_string(),
-                })?;
-            let reader = BufReader::new(file);
-
-            // Kanji metas are only frequencies
-            let mut stream =
-                JsonDeserializer::from_reader(reader).into_iter::<Vec<DatabaseMetaFrequency>>();
-
-            match stream.next() {
-                Some(Ok(entries)) => entries,
-                Some(Err(reason)) => {
-                    return Err(crate::errors::DictionaryFileError::File {
-                        outpath,
-                        reason: reason.to_string(),
-                    });
-                }
-                None => return Err(DictionaryFileError::Empty(outpath)),
-            }
-        };
-
-        #[cfg(feature = "simd")]
-        let mut entries: Vec<DatabaseMetaFrequency> = {
-            let mut json_bytes =
-                fs::read(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
-                    outpath: outpath.clone(),
-                    reason: reason.to_string(),
-                })?;
-            simd_json::from_slice(&mut json_bytes).map_err(|err| {
-                crate::errors::DictionaryFileError::File {
-                    outpath: outpath.clone(),
-                    reason: err.to_string(),
-                }
-            })?
-        };
-
-        entries.iter_mut().for_each(|entry| {
-            entry.id = Uuid::now_v7().to_string();
-            entry.dictionary = dict_name.clone();
-        });
-        Ok(entries)
+        let json_bytes = fs::read(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
+            outpath: outpath.clone(),
+            reason: reason.to_string(),
+        })?;
+        Self::convert_kanji_meta_bytes(json_bytes, outpath, &dict_name, "km", 0)
     }
 
-    pub fn convert_term_meta_file(
+    /// Parses a `term_meta_bank_*.json` buffer directly in memory with sequential deterministic IDs.
+    pub fn convert_term_meta_bytes(
+        mut json_bytes: Vec<u8>,
         outpath: PathBuf,
-        dict_name: String,
+        dict_name: &str,
+        id_prefix: &str,
+        bank_idx: usize,
     ) -> Result<Vec<DatabaseMetaMatchType>, DictionaryFileError> {
         #[cfg(not(feature = "simd"))]
-        let entries: Vec<TermMeta> = {
-            let file =
-                fs::File::open(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
-                    outpath: outpath.clone(),
-                    reason: reason.to_string(),
-                })?;
-            let reader = BufReader::new(file);
-
-            let mut stream = JsonDeserializer::from_reader(reader).into_iter::<Vec<TermMeta>>();
-            match stream.next() {
-                Some(Ok(entries)) => entries,
-                Some(Err(reason)) => {
-                    return Err(crate::errors::DictionaryFileError::File {
-                        outpath,
-                        reason: reason.to_string(),
-                    });
-                }
-                None => return Err(DictionaryFileError::Empty(outpath)),
+        let entries: Vec<TermMeta> = serde_json::from_slice(&json_bytes).map_err(|reason| {
+            DictionaryFileError::File {
+                outpath,
+                reason: reason.to_string(),
             }
-        };
+        })?;
 
         #[cfg(feature = "simd")]
         let entries: Vec<TermMeta> = {
-            let mut json_bytes =
-                fs::read(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
-                    outpath: outpath.clone(),
-                    reason: reason.to_string(),
-                })?;
-            simd_json::from_slice(&mut json_bytes).map_err(|err| {
-                crate::errors::DictionaryFileError::File {
-                    outpath: outpath.clone(),
-                    reason: err.to_string(),
-                }
+            let _ = &mut json_bytes;
+            simd_json::from_slice(&mut json_bytes).map_err(|err| DictionaryFileError::File {
+                outpath: outpath.clone(),
+                reason: err.to_string(),
             })?
         };
 
         let term_metas: Vec<DatabaseMetaMatchType> = entries
-            // entries is TermMetaBank which is Vec<TermMetaData>
             .into_iter()
-            .map(|entry| {
-                let id = Uuid::now_v7().to_string();
+            .enumerate()
+            .map(|(row_idx, entry)| {
+                let id = format!("{id_prefix}:tm:{bank_idx}:{row_idx}");
                 let TermMeta {
                     expression,
                     mode: _mode,
@@ -425,7 +411,7 @@ impl DatabaseMetaMatchType {
                             freq_expression: expression,
                             mode: TermMetaModeType::Freq,
                             data,
-                            dictionary: dict_name.clone(),
+                            dictionary: dict_name.to_owned(),
                         })
                     }
                     MetaDataMatchType::Pitch(data) => {
@@ -434,7 +420,7 @@ impl DatabaseMetaMatchType {
                             pitch_expression: expression,
                             mode: TermMetaModeType::Pitch,
                             data,
-                            dictionary: dict_name.clone(),
+                            dictionary: dict_name.to_owned(),
                         })
                     }
                     MetaDataMatchType::Phonetic(data) => {
@@ -443,13 +429,24 @@ impl DatabaseMetaMatchType {
                             phonetic_expression: expression,
                             mode: TermMetaModeType::Ipa,
                             data,
-                            dictionary: dict_name.clone(),
+                            dictionary: dict_name.to_owned(),
                         })
                     }
                 }
             })
             .collect();
         Ok(term_metas)
+    }
+
+    pub fn convert_term_meta_file(
+        outpath: PathBuf,
+        dict_name: String,
+    ) -> Result<Vec<DatabaseMetaMatchType>, DictionaryFileError> {
+        let json_bytes = fs::read(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
+            outpath: outpath.clone(),
+            reason: reason.to_string(),
+        })?;
+        Self::convert_term_meta_bytes(json_bytes, outpath, &dict_name, "tm", 0)
     }
 }
 

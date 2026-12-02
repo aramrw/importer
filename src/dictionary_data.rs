@@ -133,6 +133,26 @@ pub struct YomichanIndexFile {
     pub tag_meta: Option<IndexMap<String, IndexTag>>,
 }
 impl YomichanIndexFile {
+    /// Parses `index.json` bytes directly in memory (stripping UTF-8 BOM if present).
+    pub fn convert_index_bytes(
+        index_bytes: &[u8],
+        outpath: std::path::PathBuf,
+    ) -> Result<YomichanIndexFile, ImportError> {
+        let json_bytes = if index_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            &index_bytes[3..]
+        } else {
+            index_bytes
+        };
+
+        let index: YomichanIndexFile =
+            serde_json::from_slice(json_bytes).map_err(|e| DictionaryFileError::File {
+                outpath,
+                reason: format!("JSON deserialization failed: {}", e),
+            })?;
+
+        Ok(index)
+    }
+
     /// Converts an index file to a `YomichanIndexFile` struct.
     pub fn convert_index_file(
         outpath: std::path::PathBuf,
@@ -142,22 +162,7 @@ impl YomichanIndexFile {
                 outpath: outpath.clone(),
                 reason: e.to_string(),
             })?;
-        
-        let json_bytes = if index_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            &index_bytes[3..]
-        } else {
-            &index_bytes
-        };
-
-        let index: YomichanIndexFile = serde_json::from_slice(json_bytes)
-            .map_err(|e| {
-                DictionaryFileError::File {
-                    outpath,
-                    reason: format!("JSON deserialization failed: {}", e),
-                }
-            })?;
-        
-        Ok(index)
+        Self::convert_index_bytes(&index_bytes, outpath)
     }
 }
 

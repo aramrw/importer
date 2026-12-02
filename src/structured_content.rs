@@ -6,7 +6,7 @@ use std::{fmt, hash::Hash, marker::PhantomData};
 use indexmap::IndexMap;
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{self, MapAccess, SeqAccess, Visitor},
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::Value;
 use serde_with::skip_serializing_none;
@@ -222,14 +222,575 @@ pub enum TermGlossaryGroupType {
 }
 
 /// A term glossary entry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum TermGlossary {
     /// A content entry.
     Content(TermGlossaryContent),
     /// This is a tuple struct in js.
     /// If you see an `Array.isArray()` check on a [TermGlossary], its looking for this.
     Deinflection(TermGlossaryDeinflection),
+}
+
+impl<'de> Deserialize<'de> for TermGlossary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TermGlossaryVisitor;
+
+        impl<'de> Visitor<'de> for TermGlossaryVisitor {
+            type Value = TermGlossary;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a glossary string, tagged content object, or [formOf, rules] tuple")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(TermGlossary::Content(TermGlossaryContent::String(
+                    v.to_compact_string(),
+                )))
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let d = TermGlossaryDeinflection::deserialize(
+                    de::value::SeqAccessDeserializer::new(seq),
+                )?;
+                Ok(TermGlossary::Deinflection(d))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let tagged =
+                    TaggedContent::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(TermGlossary::Content(TermGlossaryContent::Tagged(tagged)))
+            }
+        }
+
+        deserializer.deserialize_any(TermGlossaryVisitor)
+    }
+}
+
+/// Zero-AST streaming deserializer that turns a Yomitan glossary entry directly into
+/// [`TermGlossaryGroupType`] without building intermediate DOM/element trees.
+pub(crate) struct DirectHtmlGlossary(pub TermGlossaryGroupType);
+
+struct DirectHtmlContentSeed<'a>(&'a mut CompactString);
+
+impl<'de, 'a> DeserializeSeed<'de> for DirectHtmlContentSeed<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, 'a> Visitor<'de> for DirectHtmlContentSeed<'a> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a string, array of content, or structured content element")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<(), E>
+    where
+        E: de::Error,
+    {
+        push_escaped_html_text(self.0, v);
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(DirectHtmlContentSeed(self.0))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        #[derive(Default)]
+        struct ImgPartial {
+            data: Option<IndexMap<CompactString, CompactString>>,
+            path: Option<CompactString>,
+            width: Option<f32>,
+            height: Option<f32>,
+            preferred_width: Option<f32>,
+            preferred_height: Option<f32>,
+            title: Option<CompactString>,
+            alt: Option<CompactString>,
+            description: Option<CompactString>,
+            pixelated: Option<bool>,
+            image_rendering: Option<ImageRendering>,
+            appearance: Option<ImageAppearance>,
+            background: Option<bool>,
+            collapsed: Option<bool>,
+            collapsible: Option<bool>,
+            vertical_align: Option<VerticalAlign>,
+            size_units: Option<SizeUnits>,
+            border: Option<CompactString>,
+            border_radius: Option<String>,
+        }
+
+        let mut tag: Option<HtmlTag> = None;
+        let mut ty: Option<CompactString> = None;
+        let mut data: Option<IndexMap<CompactString, CompactString>> = None;
+        let mut lang: Option<CompactString> = None;
+        let mut title: Option<CompactString> = None;
+        let mut open: Option<bool> = None;
+        let mut style: Option<StructuredContentStyle> = None;
+        let mut href: Option<CompactString> = None;
+        let mut col_span: Option<u16> = None;
+        let mut row_span: Option<u16> = None;
+        let mut content_html: Option<CompactString> = None;
+        let mut img_partial: Option<Box<ImgPartial>> = None;
+
+        while let Some(key) = map.next_key::<CompactString>()? {
+            if matches!(tag, Some(HtmlTag::Img)) {
+                let p = img_partial.get_or_insert_with(|| Box::new(ImgPartial::default()));
+                if let Some(t) = title.take() {
+                    p.title = Some(t);
+                }
+                if let Some(d) = data.take() {
+                    p.data = Some(d);
+                }
+                match key.as_str() {
+                    "tag" => {
+                        let _: HtmlTag = map.next_value()?;
+                    }
+                    "content" => {
+                        let _: de::IgnoredAny = map.next_value()?;
+                    }
+                    "data" => p.data = Some(map.next_value()?),
+                    "path" => p.path = Some(map.next_value()?),
+                    "width" => p.width = Some(map.next_value()?),
+                    "height" => p.height = Some(map.next_value()?),
+                    "preferredWidth" => p.preferred_width = Some(map.next_value()?),
+                    "preferredHeight" => p.preferred_height = Some(map.next_value()?),
+                    "title" => p.title = Some(map.next_value()?),
+                    "alt" => p.alt = Some(map.next_value()?),
+                    "description" => p.description = Some(map.next_value()?),
+                    "pixelated" => p.pixelated = Some(map.next_value()?),
+                    "imageRendering" => p.image_rendering = Some(map.next_value()?),
+                    "appearance" => p.appearance = Some(map.next_value()?),
+                    "background" => p.background = Some(map.next_value()?),
+                    "collapsed" => p.collapsed = Some(map.next_value()?),
+                    "collapsible" => p.collapsible = Some(map.next_value()?),
+                    "verticalAlign" => p.vertical_align = Some(map.next_value()?),
+                    "sizeUnits" => p.size_units = Some(map.next_value()?),
+                    "border" => p.border = Some(map.next_value()?),
+                    "borderRadius" => p.border_radius = Some(map.next_value()?),
+                    _ => {
+                        let _: de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                continue;
+            }
+
+            match key.as_str() {
+                "tag" => {
+                    let t: HtmlTag = map.next_value()?;
+                    if t == HtmlTag::Img {
+                        let p = img_partial.get_or_insert_with(|| Box::new(ImgPartial::default()));
+                        if let Some(t) = title.take() {
+                            p.title = Some(t);
+                        }
+                        if let Some(d) = data.take() {
+                            p.data = Some(d);
+                        }
+                    }
+                    tag = Some(t);
+                }
+                "type" => ty = Some(map.next_value()?),
+                "content" => {
+                    let mut inner = CompactString::default();
+                    map.next_value_seed(DirectHtmlContentSeed(&mut inner))?;
+                    content_html = Some(inner);
+                }
+                "data" => data = Some(map.next_value()?),
+                "lang" => lang = Some(map.next_value()?),
+                "title" => title = Some(map.next_value()?),
+                "open" => open = Some(map.next_value()?),
+                "style" => style = Some(map.next_value()?),
+                "href" => href = Some(map.next_value()?),
+                "colSpan" => col_span = Some(map.next_value()?),
+                "rowSpan" => row_span = Some(map.next_value()?),
+                "path" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .path = Some(map.next_value()?);
+                }
+                "width" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .width = Some(map.next_value()?);
+                }
+                "height" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .height = Some(map.next_value()?);
+                }
+                "preferredWidth" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .preferred_width = Some(map.next_value()?);
+                }
+                "preferredHeight" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .preferred_height = Some(map.next_value()?);
+                }
+                "alt" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .alt = Some(map.next_value()?);
+                }
+                "description" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .description = Some(map.next_value()?);
+                }
+                "pixelated" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .pixelated = Some(map.next_value()?);
+                }
+                "imageRendering" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .image_rendering = Some(map.next_value()?);
+                }
+                "appearance" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .appearance = Some(map.next_value()?);
+                }
+                "background" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .background = Some(map.next_value()?);
+                }
+                "collapsed" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .collapsed = Some(map.next_value()?);
+                }
+                "collapsible" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .collapsible = Some(map.next_value()?);
+                }
+                "verticalAlign" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .vertical_align = Some(map.next_value()?);
+                }
+                "sizeUnits" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .size_units = Some(map.next_value()?);
+                }
+                "border" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .border = Some(map.next_value()?);
+                }
+                "borderRadius" => {
+                    img_partial
+                        .get_or_insert_with(|| Box::new(ImgPartial::default()))
+                        .border_radius = Some(map.next_value()?);
+                }
+                _ => {
+                    let _: de::IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+
+        let buf = self.0;
+        let Some(tag) = tag else {
+            if ty.as_deref() == Some("structured-content") {
+                let inner = content_html.ok_or_else(|| de::Error::missing_field("content"))?;
+                buf.push_str("<div>");
+                buf.push_str(&inner);
+                buf.push_str("</div>");
+                return Ok(());
+            }
+            return Err(de::Error::custom(
+                "Unknown map structure for ContentMatchType",
+            ));
+        };
+
+        match tag {
+            HtmlTag::Img => {
+                let p = img_partial.ok_or_else(|| de::Error::missing_field("path"))?;
+                let img = ImageElement {
+                    tag: HtmlTag::Img,
+                    content: None,
+                    vertical_align: p.vertical_align,
+                    border: p.border,
+                    border_radius: p.border_radius,
+                    size_units: p.size_units,
+                    data: p.data.or(data),
+                    path: p.path.ok_or_else(|| de::Error::missing_field("path"))?,
+                    width: p.width,
+                    height: p.height,
+                    preferred_width: p.preferred_width,
+                    preferred_height: p.preferred_height,
+                    title: p.title.or(title),
+                    alt: p.alt,
+                    description: p.description,
+                    pixelated: p.pixelated,
+                    image_rendering: p.image_rendering,
+                    appearance: p.appearance,
+                    background: p.background,
+                    collapsed: p.collapsed,
+                    collapsible: p.collapsible,
+                };
+                TermGlossaryContent::render_image_html(&img, buf);
+            }
+            HtmlTag::Break => {
+                buf.push_str("<br");
+                push_data_attributes(buf, &data);
+                buf.push('>');
+            }
+            HtmlTag::Anchor => {
+                let href = href.ok_or_else(|| de::Error::missing_field("href"))?;
+                buf.push_str("<a href=\"");
+                push_escaped_html_attr(buf, &href);
+                buf.push('"');
+                if let Some(lang) = &lang {
+                    buf.push_str(" lang=\"");
+                    push_escaped_html_attr(buf, lang);
+                    buf.push('"');
+                }
+                buf.push('>');
+                let is_external = href.starts_with("http://") || href.starts_with("https://");
+                if is_external {
+                    buf.push_str("<span>");
+                    if let Some(inner) = &content_html {
+                        buf.push_str(inner);
+                    }
+                    buf.push_str("</span><span style=\"display:none;\"></span>");
+                } else if let Some(inner) = &content_html {
+                    buf.push_str(inner);
+                }
+                buf.push_str("</a>");
+            }
+            HtmlTag::Div
+            | HtmlTag::Span
+            | HtmlTag::OrderedList
+            | HtmlTag::UnorderedList
+            | HtmlTag::ListItem
+            | HtmlTag::Details
+            | HtmlTag::Summary => {
+                let tag_str = tag.as_html_str();
+                buf.push('<');
+                buf.push_str(tag_str);
+                push_data_attributes(buf, &data);
+                if let Some(lang) = &lang {
+                    buf.push_str(" lang=\"");
+                    push_escaped_html_attr(buf, lang);
+                    buf.push('"');
+                }
+                if let Some(title) = &title {
+                    buf.push_str(" title=\"");
+                    push_escaped_html_attr(buf, title);
+                    buf.push('"');
+                }
+                if open == Some(true) {
+                    buf.push_str(" open=\"\"");
+                }
+                if let Some(style) = &style {
+                    style.push_style_attr(buf);
+                }
+                buf.push('>');
+                if let Some(inner) = &content_html {
+                    buf.push_str(inner);
+                }
+                buf.push_str("</");
+                buf.push_str(tag_str);
+                buf.push('>');
+            }
+            HtmlTag::Ruby
+            | HtmlTag::RubyText
+            | HtmlTag::RubyParenthesis
+            | HtmlTag::Table
+            | HtmlTag::Thead
+            | HtmlTag::TableFooter
+            | HtmlTag::TableBody
+            | HtmlTag::TableRow
+            | HtmlTag::TableGeneric => {
+                let tag_str = tag.as_html_str();
+                buf.push('<');
+                buf.push_str(tag_str);
+                push_data_attributes(buf, &data);
+                if let Some(lang) = &lang {
+                    buf.push_str(" lang=\"");
+                    push_escaped_html_attr(buf, lang);
+                    buf.push('"');
+                }
+                buf.push('>');
+                if let Some(inner) = &content_html {
+                    buf.push_str(inner);
+                }
+                buf.push_str("</");
+                buf.push_str(tag_str);
+                buf.push('>');
+            }
+            HtmlTag::TableData | HtmlTag::TableHeader => {
+                use std::fmt::Write;
+                let tag_str = tag.as_html_str();
+                buf.push('<');
+                buf.push_str(tag_str);
+                push_data_attributes(buf, &data);
+                if let Some(cs) = col_span {
+                    let _ = write!(buf, " colspan=\"{cs}\"");
+                }
+                if let Some(rs) = row_span {
+                    let _ = write!(buf, " rowspan=\"{rs}\"");
+                }
+                if let Some(lang) = &lang {
+                    buf.push_str(" lang=\"");
+                    push_escaped_html_attr(buf, lang);
+                    buf.push('"');
+                }
+                if let Some(style) = &style {
+                    style.push_style_attr(buf);
+                }
+                buf.push('>');
+                if let Some(inner) = &content_html {
+                    buf.push_str(inner);
+                }
+                buf.push_str("</");
+                buf.push_str(tag_str);
+                buf.push('>');
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for DirectHtmlGlossary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DirectHtmlGlossaryVisitor;
+
+        impl<'de> Visitor<'de> for DirectHtmlGlossaryVisitor {
+            type Value = DirectHtmlGlossary;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a glossary string, tagged content map, or deinflection tuple")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let mut html = CompactString::default();
+                push_escaped_html_text(&mut html, v.trim());
+                Ok(DirectHtmlGlossary(TermGlossaryGroupType::Content(
+                    TermGlossaryContentGroup { html },
+                )))
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let d = TermGlossaryDeinflection::deserialize(
+                    de::value::SeqAccessDeserializer::new(seq),
+                )?;
+                Ok(DirectHtmlGlossary(TermGlossaryGroupType::Deinflection(d)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut ty: Option<CompactString> = None;
+                let mut sc_html: Option<CompactString> = None;
+                let mut text: Option<CompactString> = None;
+                let mut img: Option<Box<ImageElement>> = None;
+
+                while let Some(key) = map.next_key::<CompactString>()? {
+                    match key.as_str() {
+                        "type" => ty = Some(map.next_value()?),
+                        "content" => {
+                            let mut html = CompactString::default();
+                            map.next_value_seed(DirectHtmlContentSeed(&mut html))?;
+                            sc_html = Some(html);
+                        }
+                        "text" => text = Some(map.next_value()?),
+                        "img" => img = Some(map.next_value()?),
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                let ty = ty.ok_or_else(|| de::Error::missing_field("type"))?;
+                let html = match ty.as_str() {
+                    "text" => {
+                        let t = text.ok_or_else(|| de::Error::missing_field("text"))?;
+                        let mut buf = CompactString::default();
+                        push_escaped_html_text(&mut buf, t.trim());
+                        buf
+                    }
+                    "img" => {
+                        let image = img.ok_or_else(|| de::Error::missing_field("img"))?;
+                        let mut buf = CompactString::default();
+                        TermGlossaryContent::render_image_html(&image, &mut buf);
+                        buf
+                    }
+                    "structured-content" => {
+                        sc_html.ok_or_else(|| de::Error::missing_field("content"))?
+                    }
+                    other => {
+                        return Err(de::Error::unknown_variant(
+                            other,
+                            &["text", "img", "structured-content"],
+                        ));
+                    }
+                };
+                Ok(DirectHtmlGlossary(TermGlossaryGroupType::Content(
+                    TermGlossaryContentGroup { html },
+                )))
+            }
+        }
+
+        deserializer.deserialize_any(DirectHtmlGlossaryVisitor)
+    }
+}
+
+/// Fast term-bank entry wrapper that streams structured content directly into HTML strings.
+#[derive(Deserialize)]
+pub(crate) struct FastTermEntryItem {
+    pub expression: CompactString,
+    pub reading: CompactString,
+    pub def_tags: Option<CompactString>,
+    pub rules: CompactString,
+    pub score: i128,
+    pub glossary: Vec<DirectHtmlGlossary>,
+    pub sequence: i128,
+    pub term_tags: CompactString,
 }
 
 impl From<TermGlossary> for TermGlossaryGroupType {
@@ -440,47 +1001,67 @@ fn decode_html_entity(s: &str) -> Option<(CompactString, usize)> {
 #[inline]
 fn push_escaped_html_text(buffer: &mut CompactString, text: &str) {
     let bytes = text.as_bytes();
-    let mut last = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let replacement = match b {
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let next_special = match memchr::memchr3(b'&', b'<', b'>', &bytes[pos..]) {
+            Some(off) => {
+                if let Some(nl_off) = memchr::memchr(b'\n', &bytes[pos..pos + off]) {
+                    pos + nl_off
+                } else {
+                    pos + off
+                }
+            }
+            None => match memchr::memchr(b'\n', &bytes[pos..]) {
+                Some(nl_off) => pos + nl_off,
+                None => break,
+            },
+        };
+        if pos < next_special {
+            buffer.push_str(&text[pos..next_special]);
+        }
+        let replacement = match bytes[next_special] {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
             b'\n' => "<br>",
-            _ => continue,
+            _ => unreachable!(),
         };
-        if last < i {
-            buffer.push_str(&text[last..i]);
-        }
         buffer.push_str(replacement);
-        last = i + 1;
+        pos = next_special + 1;
     }
-    if last < bytes.len() {
-        buffer.push_str(&text[last..]);
+    if pos < bytes.len() {
+        buffer.push_str(&text[pos..]);
     }
 }
 
 #[inline]
 fn push_escaped_html_attr(buffer: &mut CompactString, val: &str) {
     let bytes = val.as_bytes();
-    let mut last = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let replacement = match b {
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let off1 = memchr::memchr3(b'&', b'<', b'>', &bytes[pos..]);
+        let search_end = off1.map_or(bytes.len() - pos, |o| o);
+        let off2 = memchr::memchr2(b'"', b'\'', &bytes[pos..pos + search_end]);
+        let Some(next_off) = off2.or(off1) else {
+            break;
+        };
+        let next_special = pos + next_off;
+        if pos < next_special {
+            buffer.push_str(&val[pos..next_special]);
+        }
+        let replacement = match bytes[next_special] {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
             b'"' => "&quot;",
             b'\'' => "&#39;",
-            _ => continue,
+            _ => unreachable!(),
         };
-        if last < i {
-            buffer.push_str(&val[last..i]);
-        }
         buffer.push_str(replacement);
-        last = i + 1;
+        pos = next_special + 1;
     }
-    if last < bytes.len() {
-        buffer.push_str(&val[last..]);
+    if pos < bytes.len() {
+        buffer.push_str(&val[pos..]);
     }
 }
 
@@ -872,13 +1453,47 @@ pub struct TermGlossaryDeinflection {
 }
 
 /// The content of a term glossary.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum TermGlossaryContent {
     /// A string.
     String(CompactString),
     /// Tagged content.
     Tagged(TaggedContent),
+}
+
+impl<'de> Deserialize<'de> for TermGlossaryContent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TermGlossaryContentVisitor;
+
+        impl<'de> Visitor<'de> for TermGlossaryContentVisitor {
+            type Value = TermGlossaryContent;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a glossary string or tagged content object")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(TermGlossaryContent::String(v.to_compact_string()))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let tagged =
+                    TaggedContent::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(TermGlossaryContent::Tagged(tagged))
+            }
+        }
+
+        deserializer.deserialize_any(TermGlossaryContentVisitor)
+    }
 }
 
 /// Tagged content.
@@ -2083,13 +2698,47 @@ pub struct LinkElement {
 }
 
 /// A number or a string.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum NumberOrString {
     /// A number.
     Number(f64),
     /// A string.
     String(CompactString),
+}
+
+impl<'de> Deserialize<'de> for NumberOrString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct NumberOrStringVisitor;
+
+        impl<'de> Visitor<'de> for NumberOrStringVisitor {
+            type Value = NumberOrString;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a number or string")
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(NumberOrString::Number(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(NumberOrString::Number(v as f64))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(NumberOrString::Number(v as f64))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(NumberOrString::String(v.to_compact_string()))
+            }
+        }
+
+        deserializer.deserialize_any(NumberOrStringVisitor)
+    }
 }
 
 /// An image element.
@@ -3387,5 +4036,63 @@ mod tests {
             "<ol data-sc-content=\"glosses\" lang=\"en\"><li><div><span data-sc-content=\"tag\" data-sc-category=\"partOfSpeech\" lang=\"es\" title=\"reflexive verb\">vr</span></div></li></ol>\
              <div data-sc-content=\"backlink\"><a href=\"https://en.wiktionary.org/wiki/calar#Spanish\"><span>Wiktionary</span><span style=\"display:none;\"></span></a> | <a href=\"?query=calar\">Internal</a></div>"
         );
+    }
+
+    #[test]
+    fn test_direct_html_glossary_byte_parity_including_out_of_order_keys() {
+        let samples = [
+            r#""simple <text> & line\nbreak""#,
+            r#"["食べ", ["v1", "neg"]]"#,
+            r#"{"type": "text", "text": "  plain & <escaped>  "}"#,
+            r#"{"type": "img", "img": {"tag": "img", "path": "img/a.png", "width": 32.0, "sizeUnits": "px", "alt": "pic & 1"}}"#,
+            r#"{
+                "type": "structured-content",
+                "content": [
+                    {
+                        "content": ["first child", {"tag": "br", "data": {"sep": "yes"}}],
+                        "data": {"content": "hdr", "mode": "1"},
+                        "lang": "ja",
+                        "title": "t <1>",
+                        "open": true,
+                        "style": {"fontWeight": "bold", "marginLeft": 0.5},
+                        "tag": "details"
+                    },
+                    {
+                        "tag": "a",
+                        "href": "https://example.com?a=1&b=2",
+                        "lang": "en",
+                        "content": "ext"
+                    },
+                    {
+                        "tag": "a",
+                        "href": "?query=term",
+                        "content": "int"
+                    },
+                    {
+                        "tag": "table",
+                        "content": {
+                            "tag": "tr",
+                            "content": [
+                                {"tag": "th", "colSpan": 2, "rowSpan": 3, "content": "H"},
+                                {"tag": "td", "content": {"type": "structured-content", "content": "nested div"}}
+                            ]
+                        }
+                    },
+                    {
+                        "width": 64.0,
+                        "path": "images/pre_tag.png",
+                        "tag": "img",
+                        "pixelated": true
+                    }
+                ]
+            }"#,
+        ];
+
+        for raw in samples {
+            let ast: TermGlossary = serde_json::from_str(raw).unwrap();
+            let expected: TermGlossaryGroupType = ast.into();
+            let direct: DirectHtmlGlossary = serde_json::from_str(raw).unwrap();
+            assert_eq!(direct.0, expected, "parity mismatch for JSON: {raw}");
+        }
     }
 }

@@ -79,7 +79,7 @@ pub mod structured_content;
 pub mod utils;
 
 pub use dictionary_database::DatabaseDictionaryData;
-pub use dictionary_importer::import_dictionary;
+pub use dictionary_importer::{ImportBatch, import_dictionary, import_dictionary_streaming};
 
 #[cfg(test)]
 mod importer_tests {
