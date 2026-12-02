@@ -10,7 +10,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! yomichan_importer = { version = "0.0.2", features = ["full"] }
+//! yomichan_importer = { version = "0.0.3", features = ["full"] }
 //! ```
 //!
 //! ## Load into memory
