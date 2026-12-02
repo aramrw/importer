@@ -7,11 +7,11 @@
 //! ```toml
 //! [dependencies]
 //! # features = ["simd", "rayon", "trace"]
-//! importer = { git = "https://github.com/aramrw/importer", features = ["rayon"] }
+//! yomichan_importer = { git = "https://github.com/aramrw/importer", features = ["rayon"] }
 //! ```
 //!
 //! ```no_run
-//! use importer::import_dictionary;
+//! use yomichan_importer::import_dictionary;
 //!
 //! let path = std::path::Path::new("./dictionaries/kotobankesjp");
 //! let data = import_dictionary(path).unwrap();
@@ -79,7 +79,7 @@ pub mod structured_content;
 pub mod utils;
 
 pub use dictionary_database::DatabaseDictionaryData;
-pub use dictionary_importer::import_dictionary;
+pub use dictionary_importer::{ImportBatch, import_dictionary, import_dictionary_streaming};
 
 #[cfg(test)]
 mod importer_tests {

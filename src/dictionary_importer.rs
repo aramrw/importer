@@ -8,27 +8,22 @@ use crate::dictionary_database::{
     DatabaseTag, DatabaseTermEntry, DatabaseTermEntryTuple, MediaDataArrayBufferContent,
 };
 use crate::errors::{DictionaryFileError, ImportError, ImportZipError, TagBankFileError};
-use crate::structured_content::TermEntryItem;
+use crate::structured_content::FastTermEntryItem;
 use std::io::Read;
 
 use chrono::prelude::*;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-#[cfg(not(feature = "simd"))]
-use serde_json::Deserializer as JsonDeserializer;
-use std::error::Error;
+use serde_with::{NoneAsEmptyString, serde_as};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::{fs, io};
-use tempfile::tempdir;
 use tinyzip::{Archive, Compression};
-use uuid::Uuid;
 
 #[cfg(feature = "trace")]
 use tracing::debug;
 
-// #[cfg(feature = "simd")]
-// use memchr::memmem;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
@@ -393,103 +388,576 @@ pub struct ImportRequirementContext {
 /// Deserializable type mapping a `kanji_bank_$i.json` file.
 pub type KanjiBank = Vec<DatabaseKanjiEntry>;
 
-/// Helper function to prevent Zip Slip vulnerabilities
-fn sanitize_zip_path(name: &str) -> std::path::PathBuf {
-    let mut path = std::path::PathBuf::new();
-    for component in std::path::Path::new(name).components() {
-        // Only keep standard path components, stripping root ('/') and parent ('..') traversals
-        if let std::path::Component::Normal(c) = component {
-            path.push(c);
-        }
-    }
-    path
+/// Six-element array layout matching Yomitan `kanji_bank_*.json` entries
+/// (`[character, onyomi, kunyomi, tags, meanings, stats]`).
+#[serde_as]
+#[derive(Deserialize)]
+struct KanjiBankItem(
+    String,
+    #[serde_as(as = "NoneAsEmptyString")] Option<String>,
+    #[serde_as(as = "NoneAsEmptyString")] Option<String>,
+    #[serde_as(as = "NoneAsEmptyString")] Option<String>,
+    Vec<String>,
+    Option<IndexMap<String, String>>,
+);
+
+/// A parsed batch of dictionary items emitted while streaming an archive.
+pub enum ImportBatch {
+    Terms(Vec<DatabaseTermEntryTuple>),
+    TermMeta(Vec<DatabaseMetaMatchType>),
+    Kanji(Vec<DatabaseKanjiEntry>),
+    KanjiMeta(Vec<DatabaseMetaFrequency>),
+    Tags(Vec<DatabaseTag>),
 }
 
-fn extract_dict_zip<P: AsRef<std::path::Path>>(
-    zip_path: P,
-) -> Result<(tempfile::TempDir, std::path::PathBuf), ImportZipError> {
-    let temp_dir = tempfile::tempdir().map_err(ImportZipError::Io)?;
-    let temp_dir_path = temp_dir.path().to_owned();
-    let file = fs::File::open(zip_path).map_err(ImportZipError::Io)?;
+/// Deterministic 8-hex-char FNV-1a prefix derived from the dictionary title so
+/// sequential primary keys are unique across dictionaries without per-row UUIDs.
+fn dict_id_prefix(dict_name: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in dict_name.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let folded = ((hash >> 32) ^ hash) as u32;
+    format!("{folded:08x}")
+}
 
-    let archive = Archive::try_from(file).map_err(|e| ImportZipError::Any(e.into()))?;
+/// Returns true for macOS archive metadata (`__MACOSX/` directories or `._*` AppleDouble files).
+pub(crate) fn is_ignored_archive_entry(path: &str) -> bool {
+    let mut segments = path
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty());
+    let mut last_seg = "";
+    for seg in &mut segments {
+        if seg == "__MACOSX" {
+            return true;
+        }
+        last_seg = seg;
+    }
+    last_seg.starts_with("._")
+}
 
-    // Buffer for reading file paths (MAX_PATH is usually plenty)
-    let mut path_buf = [0u8; 1024];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BankKind {
+    Index,
+    Styles,
+    TagBank,
+    KanjiMetaBank,
+    KanjiBank,
+    TermMetaBank,
+    TermBank,
+}
+
+fn classify_bank_file(path_str: &str) -> Option<BankKind> {
+    if path_str.is_empty() || path_str.ends_with('/') || is_ignored_archive_entry(path_str) {
+        return None;
+    }
+    let file_name = path_str
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path_str);
+    if file_name.is_empty() || file_name.starts_with("._") {
+        return None;
+    }
+
+    if file_name.contains("term_bank") {
+        Some(BankKind::TermBank)
+    } else if file_name.contains("index.json") {
+        Some(BankKind::Index)
+    } else if file_name == "styles.css" {
+        Some(BankKind::Styles)
+    } else if file_name.contains("term_meta_bank") {
+        Some(BankKind::TermMetaBank)
+    } else if file_name.contains("kanji_meta_bank") {
+        Some(BankKind::KanjiMetaBank)
+    } else if file_name.contains("kanji_bank") {
+        Some(BankKind::KanjiBank)
+    } else if file_name.contains("tag_bank") {
+        Some(BankKind::TagBank)
+    } else {
+        None
+    }
+}
+
+enum SourceBank<'a> {
+    ZipSlice {
+        path: PathBuf,
+        compressed: &'a [u8],
+        compression: Compression,
+        uncompressed_size: usize,
+    },
+    DiskFile(PathBuf),
+}
+
+impl<'a> SourceBank<'a> {
+    fn path(&self) -> &Path {
+        match self {
+            SourceBank::ZipSlice { path, .. } => path,
+            SourceBank::DiskFile(path) => path,
+        }
+    }
+
+    fn read_bytes(&self) -> Result<Vec<u8>, String> {
+        match self {
+            SourceBank::ZipSlice {
+                path,
+                compressed,
+                compression,
+                uncompressed_size,
+            } => match compression {
+                Compression::Stored => Ok(compressed.to_vec()),
+                Compression::Deflated => {
+                    // Cap preallocation against bogus headers while avoiding reallocations for normal banks.
+                    let cap = (*uncompressed_size).min(64 * 1024 * 1024);
+                    let mut out = Vec::with_capacity(cap);
+                    let mut decoder = flate2::read::DeflateDecoder::new(*compressed);
+                    decoder
+                        .read_to_end(&mut out)
+                        .map_err(|e| format!("Failed to inflate {:?}: {}", path, e))?;
+                    Ok(out)
+                }
+                _ => Err(format!("Unsupported zip compression for {:?}", path)),
+            },
+            SourceBank::DiskFile(path) => {
+                fs::read(path).map_err(|e| format!("Failed to read {:?}: {}", path, e))
+            }
+        }
+    }
+}
+
+struct CollectedSources<'a> {
+    index: Option<SourceBank<'a>>,
+    styles_candidates: Vec<SourceBank<'a>>,
+    tag_banks: Vec<SourceBank<'a>>,
+    kanji_meta_banks: Vec<SourceBank<'a>>,
+    kanji_banks: Vec<SourceBank<'a>>,
+    term_meta_banks: Vec<SourceBank<'a>>,
+    term_banks: Vec<SourceBank<'a>>,
+}
+
+impl<'a> CollectedSources<'a> {
+    fn new() -> Self {
+        Self {
+            index: None,
+            styles_candidates: Vec::new(),
+            tag_banks: Vec::with_capacity(2),
+            kanji_meta_banks: Vec::with_capacity(1),
+            kanji_banks: Vec::with_capacity(2),
+            term_meta_banks: Vec::with_capacity(8),
+            term_banks: Vec::with_capacity(16),
+        }
+    }
+
+    fn push_bank(&mut self, kind: BankKind, bank: SourceBank<'a>) {
+        match kind {
+            BankKind::Index => self.index = Some(bank),
+            BankKind::Styles => self.styles_candidates.push(bank),
+            BankKind::TagBank => self.tag_banks.push(bank),
+            BankKind::KanjiMetaBank => self.kanji_meta_banks.push(bank),
+            BankKind::KanjiBank => self.kanji_banks.push(bank),
+            BankKind::TermMetaBank => self.term_meta_banks.push(bank),
+            BankKind::TermBank => self.term_banks.push(bank),
+        }
+    }
+
+    fn take_matching_styles(&mut self) -> String {
+        let index_parent = self
+            .index
+            .as_ref()
+            .and_then(|src| src.path().parent().map(Path::to_path_buf));
+        let styles_src = self
+            .styles_candidates
+            .iter()
+            .find(|cand| cand.path().parent().map(Path::to_path_buf) == index_parent);
+        match styles_src {
+            Some(src) => src
+                .read_bytes()
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+}
+
+fn collect_zip_sources<'a>(zip_bytes: &'a [u8]) -> Result<CollectedSources<'a>, ImportError> {
+    let archive = Archive::open(zip_bytes)
+        .map_err(|e| ImportError::Custom(format!("Failed to open zip archive: {e:?}")))?;
+
+    let mut path_buf = [0u8; 2048];
+    let mut sources = CollectedSources::new();
 
     for entry in archive.entries() {
-        let entry = entry.map_err(|e| ImportZipError::Any(e.into()))?;
-
-        // Fix 1 & 2: Provide a buffer to read_path and handle the specific error type
+        let entry = entry
+            .map_err(|e| ImportError::Custom(format!("Failed to read zip entry: {e:?}")))?;
         let path_bytes = entry
             .read_path(&mut path_buf)
-            .map_err(|e| ImportZipError::Any(e.into()))?;
+            .map_err(|e| ImportError::Custom(format!("Failed to read zip entry path: {e:?}")))?;
         let name_str = String::from_utf8_lossy(path_bytes);
 
-        let safe_path = sanitize_zip_path(&name_str);
-        let out_path = temp_dir_path.join(safe_path);
-
-        if name_str.ends_with('/') {
-            fs::create_dir_all(&out_path).map_err(ImportZipError::Io)?;
+        let Some(kind) = classify_bank_file(&name_str) else {
             continue;
-        }
+        };
 
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(ImportZipError::Io)?;
-        }
-
-        let mut writer = fs::File::create(&out_path).map_err(ImportZipError::Io)?;
-        let size = entry.uncompressed_size();
-
-        // Fix 3: tinyzip uses 'DeflateDecoder' (or similar) but usually provides
-        // a reader that handles decompression automatically or via specific types.
-        match entry
+        let compression = entry
             .compression()
-            .map_err(|e| ImportZipError::Any(e.into()))?
-        {
-            Compression::Deflated => {
-                // In tinyzip, entry.reader() usually provides the decompressor
-                // wrap based on the compression type found.
-                let mut decoder = entry
-                    .reader()
-                    .map_err(|e| ImportZipError::Any(e.into()))?
-                    // from the std::io::Read trait;
-                    .take(size);
-                io::copy(&mut decoder, &mut writer).map_err(ImportZipError::Io)?;
-            }
-            Compression::Stored => {
-                let mut reader = entry.reader().map_err(|e| ImportZipError::Any(e.into()))?;
-                io::copy(&mut reader, &mut writer).map_err(ImportZipError::Io)?;
-            }
-            _ => return Err(ImportZipError::Any("Unsupported compression".into())),
-        }
+            .map_err(|e| ImportError::Custom(format!("Failed to read zip compression: {e:?}")))?;
+        let range = entry
+            .data_range()
+            .map_err(|e| ImportError::Custom(format!("Failed to locate zip payload: {e:?}")))?;
+        let start = range.data_range.start as usize;
+        let end = range.data_range.end as usize;
+        let compressed = &zip_bytes[start..end];
+        let uncompressed_size = entry.uncompressed_size() as usize;
+
+        sources.push_bank(
+            kind,
+            SourceBank::ZipSlice {
+                path: PathBuf::from(name_str.as_ref()),
+                compressed,
+                compression,
+                uncompressed_size,
+            },
+        );
     }
 
-    Ok((temp_dir, temp_dir_path))
+    Ok(sources)
 }
 
-/// Imports a Yomichan dictionary from a zip or folder
-///
-/// # Arguments
-///
-/// * `path` - The path to the zip file or unzipped folder
-///
-/// # Returns
-///
-/// A `Result` containing the imported dictionary data or an error.
+fn collect_dir_sources(dir: &Path) -> Result<CollectedSources<'static>, ImportError> {
+    let mut sources = CollectedSources::new();
+    collect_dir_sources_recursive(dir, &mut sources)?;
+    Ok(sources)
+}
+
+fn collect_dir_sources_recursive(
+    dir: &Path,
+    sources: &mut CollectedSources<'static>,
+) -> Result<(), io::Error> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name == "__MACOSX" || file_name.starts_with("._") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_dir_sources_recursive(&path, sources)?;
+        } else if let Some(kind) = classify_bank_file(file_name) {
+            sources.push_bank(kind, SourceBank::DiskFile(path));
+        }
+    }
+    Ok(())
+}
+
+/// Imports a Yomichan dictionary from a zip or folder.
 pub fn import_dictionary<P: AsRef<Path>>(path: P) -> Result<DatabaseDictionaryData, ImportError> {
     let path = path.as_ref();
     #[cfg(feature = "trace")]
     debug!("{path:?}");
 
     if path.is_dir() {
-        let data: DatabaseDictionaryData = prepare_dictionary(path)?;
-        Ok(data)
+        let sources = collect_dir_sources(path)?;
+        run_import_collect(sources)
     } else {
-        let (_temp_dir, extracted_path) = extract_dict_zip(path)?;
-        let data: DatabaseDictionaryData = prepare_dictionary(extracted_path)?;
-        Ok(data)
+        if !path.exists() {
+            return Err(ImportError::Zip(ImportZipError::DoesNotExist(
+                path.to_path_buf(),
+            )));
+        }
+        let zip_bytes = fs::read(path).map_err(|e| ImportError::Zip(ImportZipError::Io(e)))?;
+        let sources = collect_zip_sources(&zip_bytes)?;
+        run_import_collect(sources)
     }
+}
+
+/// Streams parsed dictionary batches directly to `on_batch` as parallel bank workers finish.
+pub fn import_dictionary_streaming<P, F>(path: P, on_batch: F) -> Result<DictionarySummary, ImportError>
+where
+    P: AsRef<Path>,
+    F: Fn(ImportBatch) -> Result<(), ImportError> + Send + Sync,
+{
+    let path = path.as_ref();
+    #[cfg(feature = "trace")]
+    debug!("{path:?}");
+
+    if path.is_dir() {
+        let sources = collect_dir_sources(path)?;
+        run_import_streaming(sources, &on_batch)
+    } else {
+        if !path.exists() {
+            return Err(ImportError::Zip(ImportZipError::DoesNotExist(
+                path.to_path_buf(),
+            )));
+        }
+        let zip_bytes = fs::read(path).map_err(|e| ImportError::Zip(ImportZipError::Io(e)))?;
+        let sources = collect_zip_sources(&zip_bytes)?;
+        run_import_streaming(sources, &on_batch)
+    }
+}
+
+fn build_validated_summary(sources: &mut CollectedSources<'_>) -> Result<(DictionarySummary, String), ImportError> {
+    let index_source = sources
+        .index
+        .as_ref()
+        .ok_or_else(|| ImportError::Custom("Dictionary archive is missing index.json".to_string()))?;
+    let index_path = index_source.path().to_path_buf();
+    let index_bytes = index_source.read_bytes().map_err(ImportError::Custom)?;
+    let index = YomichanIndexFile::convert_index_bytes(&index_bytes, index_path)?;
+
+    let styles = sources.take_matching_styles();
+    let yomitan_version = env!("CARGO_PKG_VERSION").to_string();
+    let empty_counts = SummaryCounts::new(
+        0,
+        0,
+        0,
+        0,
+        0,
+        MetaCounts::default(),
+        MetaCounts::default(),
+    );
+    let summary_details = SummaryDetails {
+        prefix_wildcard_supported: false,
+        counts: empty_counts,
+        styles,
+        yomitan_version,
+    };
+    let summary = DictionarySummary::new(index, false, summary_details)?;
+    let id_prefix = dict_id_prefix(&summary.title);
+    Ok((summary, id_prefix))
+}
+
+#[cfg(feature = "rayon")]
+fn map_banks_parallel<'a, T, F>(banks: &[SourceBank<'a>], map_fn: F) -> Result<Vec<T>, ImportError>
+where
+    F: Fn(usize, &SourceBank<'a>) -> Result<Vec<T>, String> + Send + Sync,
+    T: Send,
+{
+    let nested: Result<Vec<Vec<T>>, String> = banks
+        .par_iter()
+        .enumerate()
+        .map(|(bank_idx, bank)| map_fn(bank_idx, bank))
+        .collect();
+    nested
+        .map(|vecs| vecs.into_iter().flatten().collect())
+        .map_err(ImportError::Custom)
+}
+
+#[cfg(not(feature = "rayon"))]
+fn map_banks_parallel<'a, T, F>(banks: &[SourceBank<'a>], map_fn: F) -> Result<Vec<T>, ImportError>
+where
+    F: Fn(usize, &SourceBank<'a>) -> Result<Vec<T>, String>,
+{
+    let nested: Result<Vec<Vec<T>>, String> = banks
+        .iter()
+        .enumerate()
+        .map(|(bank_idx, bank)| map_fn(bank_idx, bank))
+        .collect();
+    nested
+        .map(|vecs| vecs.into_iter().flatten().collect())
+        .map_err(ImportError::Custom)
+}
+
+#[cfg(feature = "rayon")]
+fn for_each_bank_parallel<'a, F>(banks: &[SourceBank<'a>], work: F) -> Result<(), ImportError>
+where
+    F: Fn(usize, &SourceBank<'a>) -> Result<(), String> + Send + Sync,
+{
+    banks
+        .par_iter()
+        .enumerate()
+        .try_for_each(|(bank_idx, bank)| work(bank_idx, bank))
+        .map_err(ImportError::Custom)
+}
+
+#[cfg(not(feature = "rayon"))]
+fn for_each_bank_parallel<'a, F>(banks: &[SourceBank<'a>], work: F) -> Result<(), ImportError>
+where
+    F: Fn(usize, &SourceBank<'a>) -> Result<(), String>,
+{
+    banks
+        .iter()
+        .enumerate()
+        .try_for_each(|(bank_idx, bank)| work(bank_idx, bank))
+        .map_err(ImportError::Custom)
+}
+
+fn run_import_collect(mut sources: CollectedSources<'_>) -> Result<DatabaseDictionaryData, ImportError> {
+    let (mut summary, id_prefix) = build_validated_summary(&mut sources)?;
+    let dict_name = summary.title.clone();
+
+    let tag_list = map_banks_parallel(&sources.tag_banks, |bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        convert_tag_bank_bytes(&bytes, bank.path(), &dict_name, &id_prefix, bank_idx)
+    })?;
+
+    let term_list = map_banks_parallel(&sources.term_banks, |bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        convert_term_bank_bytes(bytes, bank.path(), &dict_name, &id_prefix, bank_idx)
+    })?;
+
+    let kanji_meta_list = map_banks_parallel(&sources.kanji_meta_banks, |bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        DatabaseMetaMatchType::convert_kanji_meta_bytes(
+            bytes,
+            bank.path().to_path_buf(),
+            &dict_name,
+            &id_prefix,
+            bank_idx,
+        )
+        .map_err(|e| e.to_string())
+    })?;
+
+    let term_meta_list = map_banks_parallel(&sources.term_meta_banks, |bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        DatabaseMetaMatchType::convert_term_meta_bytes(
+            bytes,
+            bank.path().to_path_buf(),
+            &dict_name,
+            &id_prefix,
+            bank_idx,
+        )
+        .map_err(|e| e.to_string())
+    })?;
+
+    let kanji_list = map_banks_parallel(&sources.kanji_banks, |_bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        convert_kanji_bank_bytes(bytes, bank.path(), &dict_name)
+    })?;
+
+    let term_meta_counts = MetaCounts::count_term_metas(&term_meta_list);
+    let kanji_meta_counts = MetaCounts::count_kanji_metas(&kanji_meta_list);
+
+    summary.counts = SummaryCounts::new(
+        term_list.len(),
+        term_meta_list.len(),
+        tag_list.len(),
+        kanji_list.len(),
+        kanji_meta_list.len(),
+        term_meta_counts,
+        kanji_meta_counts,
+    );
+
+    Ok(DatabaseDictionaryData {
+        tag_list,
+        kanji_meta_list,
+        kanji_list,
+        term_meta_list,
+        term_list,
+        summary,
+    })
+}
+
+fn run_import_streaming<F>(
+    mut sources: CollectedSources<'_>,
+    on_batch: &F,
+) -> Result<DictionarySummary, ImportError>
+where
+    F: Fn(ImportBatch) -> Result<(), ImportError> + Send + Sync,
+{
+    let (mut summary, id_prefix) = build_validated_summary(&mut sources)?;
+    let dict_name = summary.title.clone();
+
+    let term_len = AtomicUsize::new(0);
+    let term_meta_len = AtomicUsize::new(0);
+    let tag_len = AtomicUsize::new(0);
+    let kanji_len = AtomicUsize::new(0);
+    let kanji_meta_len = AtomicUsize::new(0);
+    let term_freq_count = AtomicU32::new(0);
+    let term_pitch_count = AtomicU32::new(0);
+    let term_ipa_count = AtomicU32::new(0);
+    let kanji_freq_count = AtomicU32::new(0);
+
+    for_each_bank_parallel(&sources.tag_banks, |bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        let tags = convert_tag_bank_bytes(&bytes, bank.path(), &dict_name, &id_prefix, bank_idx)?;
+        if !tags.is_empty() {
+            tag_len.fetch_add(tags.len(), Ordering::Relaxed);
+            on_batch(ImportBatch::Tags(tags)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
+
+    for_each_bank_parallel(&sources.kanji_banks, |_bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        let kanji = convert_kanji_bank_bytes(bytes, bank.path(), &dict_name)?;
+        if !kanji.is_empty() {
+            kanji_len.fetch_add(kanji.len(), Ordering::Relaxed);
+            on_batch(ImportBatch::Kanji(kanji)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
+
+    for_each_bank_parallel(&sources.kanji_meta_banks, |bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        let metas = DatabaseMetaMatchType::convert_kanji_meta_bytes(
+            bytes,
+            bank.path().to_path_buf(),
+            &dict_name,
+            &id_prefix,
+            bank_idx,
+        )
+        .map_err(|e| e.to_string())?;
+        if !metas.is_empty() {
+            kanji_meta_len.fetch_add(metas.len(), Ordering::Relaxed);
+            kanji_freq_count.fetch_add(metas.len() as u32, Ordering::Relaxed);
+            on_batch(ImportBatch::KanjiMeta(metas)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
+
+    for_each_bank_parallel(&sources.term_meta_banks, |bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        let metas = DatabaseMetaMatchType::convert_term_meta_bytes(
+            bytes,
+            bank.path().to_path_buf(),
+            &dict_name,
+            &id_prefix,
+            bank_idx,
+        )
+        .map_err(|e| e.to_string())?;
+        if !metas.is_empty() {
+            let counts = MetaCounts::count_term_metas(&metas);
+            term_meta_len.fetch_add(metas.len(), Ordering::Relaxed);
+            term_freq_count.fetch_add(counts.freq, Ordering::Relaxed);
+            term_pitch_count.fetch_add(counts.pitch, Ordering::Relaxed);
+            term_ipa_count.fetch_add(counts.ipa, Ordering::Relaxed);
+            on_batch(ImportBatch::TermMeta(metas)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
+
+    for_each_bank_parallel(&sources.term_banks, |bank_idx, bank| {
+        let bytes = bank.read_bytes()?;
+        let terms = convert_term_bank_bytes(bytes, bank.path(), &dict_name, &id_prefix, bank_idx)?;
+        if !terms.is_empty() {
+            term_len.fetch_add(terms.len(), Ordering::Relaxed);
+            on_batch(ImportBatch::Terms(terms)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
+
+    let term_meta_counts = MetaCounts {
+        freq: term_freq_count.load(Ordering::Relaxed),
+        pitch: term_pitch_count.load(Ordering::Relaxed),
+        ipa: term_ipa_count.load(Ordering::Relaxed),
+    };
+    let kanji_meta_counts = MetaCounts {
+        freq: kanji_freq_count.load(Ordering::Relaxed),
+        ..Default::default()
+    };
+
+    summary.counts = SummaryCounts::new(
+        term_len.load(Ordering::Relaxed),
+        term_meta_len.load(Ordering::Relaxed),
+        tag_len.load(Ordering::Relaxed),
+        kanji_len.load(Ordering::Relaxed),
+        kanji_meta_len.load(Ordering::Relaxed),
+        term_meta_counts,
+        kanji_meta_counts,
+    );
+
+    Ok(summary)
 }
 
 /// Processes paths in parallel using Rayon.
@@ -524,218 +992,100 @@ where
 }
 
 pub fn prepare_dictionary<P: AsRef<Path>>(
-    zip_path: P,
+    dir_path: P,
 ) -> Result<DatabaseDictionaryData, ImportError> {
-    let mut index_path = PathBuf::with_capacity(50);
-    let mut tag_bank_paths: Vec<PathBuf> = Vec::with_capacity(1);
-    let mut kanji_meta_bank_paths: Vec<PathBuf> = Vec::with_capacity(1);
-    let mut kanji_bank_paths: Vec<PathBuf> = Vec::with_capacity(1);
-    let mut term_meta_bank_paths: Vec<PathBuf> = Vec::with_capacity(5);
-    let mut term_bank_paths: Vec<PathBuf> = Vec::with_capacity(5);
-
-    read_dir_helper(
-        zip_path,
-        &mut index_path,
-        &mut tag_bank_paths,
-        &mut kanji_meta_bank_paths,
-        &mut kanji_bank_paths,
-        &mut term_meta_bank_paths,
-        &mut term_bank_paths,
-    )?;
-
-    let index = YomichanIndexFile::convert_index_file(index_path)?;
-    let dict_name = index.title.clone();
-
-    // use `process_paths` where possible
-    #[cfg(feature = "trace")]
-    tracing::info!("Processing {} tag banks...", tag_bank_paths.len());
-    let tag_list: Vec<DatabaseTag> = convert_tag_bank_files(tag_bank_paths, &dict_name)?
-        .into_iter()
-        .flatten()
-        .collect();
-
-    #[cfg(feature = "trace")]
-    tracing::info!("Processing {} term banks...", term_bank_paths.len());
-    let term_list: Vec<DatabaseTermEntryTuple> = process_paths(term_bank_paths, |path| {
-        #[cfg(feature = "trace")]
-        tracing::info!(
-            "Processing term bank: {:?}",
-            path.file_name().unwrap_or_default()
-        );
-        convert_term_bank_file(path, &dict_name)
-    })?;
-
-    #[cfg(feature = "trace")]
-    tracing::info!(
-        "Processing {} kanji meta banks...",
-        kanji_meta_bank_paths.len()
-    );
-    let kanji_meta_list: Vec<DatabaseMetaFrequency> =
-        process_paths(kanji_meta_bank_paths, |path| {
-            #[cfg(feature = "trace")]
-            tracing::info!(
-                "Processing kanji meta bank: {:?}",
-                path.file_name().unwrap_or_default()
-            );
-            DatabaseMetaMatchType::convert_kanji_meta_file(path, dict_name.clone())
-        })?;
-
-    #[cfg(feature = "trace")]
-    tracing::info!(
-        "Processing {} term meta banks...",
-        term_meta_bank_paths.len()
-    );
-    let term_meta_list: Vec<DatabaseMetaMatchType> = process_paths(term_meta_bank_paths, |path| {
-        #[cfg(feature = "trace")]
-        tracing::info!(
-            "Processing term meta bank: {:?}",
-            path.file_name().unwrap_or_default()
-        );
-        DatabaseMetaMatchType::convert_term_meta_file(path, dict_name.clone())
-    })?;
-
-    #[cfg(feature = "trace")]
-    tracing::info!("Processing {} kanji banks...", kanji_bank_paths.len());
-    let kanji_list: Vec<DatabaseKanjiEntry> = process_paths(kanji_bank_paths, |path| {
-        #[cfg(feature = "trace")]
-        tracing::info!(
-            "Processing kanji bank: {:?}",
-            path.file_name().unwrap_or_default()
-        );
-        convert_kanji_bank(path, &dict_name)
-    })?;
-
-    // The rest of the function remains the same...
-    let term_meta_counts = MetaCounts::count_term_metas(&term_meta_list);
-    let kanji_meta_counts = MetaCounts::count_kanji_metas(&kanji_meta_list);
-
-    let counts = SummaryCounts::new(
-        term_list.len(),
-        term_meta_list.len(),
-        tag_list.len(),
-        kanji_list.len(),
-        kanji_meta_list.len(),
-        term_meta_counts,
-        kanji_meta_counts,
-    );
-
-    let yomitan_version = env!("CARGO_PKG_VERSION").to_string();
-    let summary_details = SummaryDetails {
-        prefix_wildcard_supported: false,
-        counts,
-        // TODO: need to parse 'styles.css' file if it exists
-        styles: "".to_string(),
-        yomitan_version,
-    };
-    let summary = DictionarySummary::new(index, false, summary_details)?;
-
-    //dbg!(&term_list);
-    Ok(DatabaseDictionaryData {
-        tag_list,
-        kanji_meta_list,
-        kanji_list,
-        term_meta_list,
-        term_list,
-        summary,
-    })
+    let sources = collect_dir_sources(dir_path.as_ref())?;
+    run_import_collect(sources)
 }
 
-// this one should probabaly be refactored to:
-// 1. include the file and err if it throws like the rest of the converts
-// 2. only handle one file and have the iteration be handled in the caller function
-fn convert_tag_bank_files(
-    outpaths: Vec<PathBuf>,
+/****************** Tag Bank Functions ******************/
+
+fn convert_tag_bank_bytes(
+    tag_bytes: &[u8],
+    outpath: &Path,
     dictionary: &str,
-) -> Result<Vec<Vec<DatabaseTag>>, TagBankFileError> {
-    outpaths
+    id_prefix: &str,
+    bank_idx: usize,
+) -> Result<Vec<DatabaseTag>, String> {
+    let tags: Vec<DictionaryDataTag> = serde_json::from_slice(tag_bytes).map_err(|e| {
+        format!(
+            "Failed to deserialize tag file {:?}: {}",
+            outpath, e
+        )
+    })?;
+    Ok(tags
         .into_iter()
-        .map(|p| {
-            let tag_str = fs::read_to_string(p)?;
-            let tag: Vec<DictionaryDataTag> = serde_json::from_str(&tag_str)?;
-            let res = tag
-                .into_iter()
-                .map(|tag| {
-                    let DictionaryDataTag {
-                        name,
-                        category,
-                        order,
-                        notes,
-                        score,
-                    } = tag;
-                    DatabaseTag {
-                        id: Uuid::now_v7().to_string(),
-                        name,
-                        category,
-                        order,
-                        notes,
-                        score,
-                        dictionary: dictionary.to_string(),
-                    }
-                })
-                .collect();
-            Ok(res)
+        .enumerate()
+        .map(|(row_idx, tag)| {
+            let DictionaryDataTag {
+                name,
+                category,
+                order,
+                notes,
+                score,
+            } = tag;
+            DatabaseTag {
+                id: format!("{id_prefix}:tg:{bank_idx}:{row_idx}"),
+                name,
+                category,
+                order,
+                notes,
+                score,
+                dictionary: dictionary.to_string(),
+            }
         })
-        .collect()
+        .collect())
 }
 
 /****************** Kanji Bank Functions ******************/
 
-fn convert_kanji_bank(
-    outpath: PathBuf,
+fn convert_kanji_bank_bytes(
+    mut json_bytes: Vec<u8>,
+    outpath: &Path,
     dict_name: &str,
-) -> Result<Vec<DatabaseKanjiEntry>, DictionaryFileError> {
+) -> Result<Vec<DatabaseKanjiEntry>, String> {
     #[cfg(not(feature = "simd"))]
-    let mut entries = {
-        use std::io::BufReader;
-
-        let file = fs::File::open(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
-            outpath: outpath.clone(),
-            reason: reason.to_string(),
-        })?;
-        let reader = BufReader::with_capacity(128 * 1024, file);
-
-        let mut stream = JsonDeserializer::from_reader(reader).into_iter::<KanjiBank>();
-        match stream.next() {
-            Some(Ok(entries)) => entries,
-            Some(Err(reason)) => {
-                return Err(crate::errors::DictionaryFileError::File {
-                    outpath,
-                    reason: reason.to_string(),
-                });
-            }
-            None => return Err(DictionaryFileError::Empty(outpath)),
-        }
+    let items: Vec<KanjiBankItem> = {
+        let _ = &mut json_bytes;
+        serde_json::from_slice(&json_bytes)
+            .map_err(|reason| format!("JSON deserialization failed for {:?}: {}", outpath, reason))?
     };
 
     #[cfg(feature = "simd")]
-    let mut entries: KanjiBank = {
-        let mut json_string =
-            fs::read_to_string(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
-                outpath: outpath.clone(),
-                reason: reason.to_string(),
-            })?;
-        let json_bytes = unsafe { json_string.as_bytes_mut() };
-        simd_json::from_slice(json_bytes).map_err(|err| {
-            crate::errors::DictionaryFileError::File {
-                outpath: outpath.clone(),
-                reason: err.to_string(),
-            }
-        })?
-    };
+    let items: Vec<KanjiBankItem> = simd_json::from_slice(&mut json_bytes).map_err(|e| {
+        format!(
+            "JSON deserialization failed for {:?}: {}. Bytes length: {}",
+            outpath,
+            e,
+            json_bytes.len()
+        )
+    })?;
 
-    for item in &mut entries {
-        item.dictionary = Some(dict_name.to_owned())
-    }
-
-    Ok(entries)
+    Ok(items
+        .into_iter()
+        .map(
+            |KanjiBankItem(character, onyomi, kunyomi, tags, meanings, stats)| DatabaseKanjiEntry {
+                character,
+                onyomi,
+                kunyomi,
+                tags,
+                meanings,
+                stats,
+                dictionary: Some(dict_name.to_owned()),
+            },
+        )
+        .collect())
 }
 
 /****************** Term Bank Functions ******************/
 
-fn convert_term_bank_file(
-    outpath: PathBuf,
+fn convert_term_bank_bytes(
+    mut json_bytes: Vec<u8>,
+    outpath: &Path,
     dict_name: &str,
-) -> Result<Vec<DatabaseTermEntryTuple>, DictionaryFileError> {
+    id_prefix: &str,
+    bank_idx: usize,
+) -> Result<Vec<DatabaseTermEntryTuple>, String> {
     #[cfg(feature = "trace")]
     debug!(
         "deserializing: {:?}",
@@ -745,132 +1095,179 @@ fn convert_term_bank_file(
     );
 
     #[cfg(not(feature = "simd"))]
-    let entries: Vec<TermEntryItem> = {
-        use std::io::BufReader;
-
-        let file = fs::File::open(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
-            outpath: outpath.clone(),
-            reason: reason.to_string(),
-        })?;
-        let reader = BufReader::with_capacity(128 * 1024, file);
-
-        let mut stream = JsonDeserializer::from_reader(reader).into_iter::<Vec<TermEntryItem>>();
-        match stream.next() {
-            Some(Ok(entries)) => entries,
-            Some(Err(reason)) => {
-                let reason: Box<dyn Error> = Box::new(reason);
-                eprintln!("{outpath:?} failed:\nreason: {reason}");
-                return Err(crate::errors::DictionaryFileError::File {
-                    outpath,
-                    reason: reason.to_string(),
-                });
-            }
-            None => return Err(DictionaryFileError::Empty(outpath)),
-        }
-    };
-
-    #[cfg(feature = "simd")]
-    let entries: Vec<TermEntryItem> = {
-        let mut json_string =
-            fs::read_to_string(&outpath).map_err(|reason| DictionaryFileError::FailedOpen {
-                outpath: outpath.clone(),
-                reason: reason.to_string(),
-            })?;
-        let json_bytes = unsafe { json_string.as_bytes_mut() };
-        simd_json::from_slice(json_bytes).map_err(|err| {
-            crate::errors::DictionaryFileError::File {
-                outpath: outpath.clone(),
-                reason: err.to_string(),
-            }
+    let entries: Vec<FastTermEntryItem> = {
+        let _ = &mut json_bytes;
+        serde_json::from_slice(&json_bytes).map_err(|reason| {
+            format!(
+                "JSON deserialization failed for {:?}: {}",
+                outpath, reason
+            )
         })?
     };
 
-    // Beginning of each word/phrase/expression (entry)
-    // ie: ["headword","reading","","",u128,[{/* main */}]]];
-    let terms: Vec<DatabaseTermEntryTuple> = entries
+    #[cfg(feature = "simd")]
+    let entries: Vec<FastTermEntryItem> = simd_json::from_slice(&mut json_bytes).map_err(|e| {
+        format!(
+            "JSON deserialization failed for {:?}: {}. Bytes length: {}",
+            outpath,
+            e,
+            json_bytes.len()
+        )
+    })?;
+
+    Ok(entries
         .into_iter()
-        .map(|entry| {
-            let TermEntryItem {
+        .enumerate()
+        .map(|(row_idx, entry)| {
+            let FastTermEntryItem {
                 expression,
                 reading,
                 def_tags,
                 rules,
                 score,
-                structured_content,
+                glossary,
                 sequence,
                 term_tags,
             } = entry;
-            let id = uuid::Uuid::now_v7().to_string();
+            let id = format!("{id_prefix}:t:{bank_idx}:{row_idx}");
             let expression_reverse = rev_str(&expression);
             let reading_reverse = rev_str(&reading);
             DatabaseTermEntryTuple(
                 id,
-                expression.to_string(),
-                reading.to_string(),
+                expression.into_string(),
+                reading.into_string(),
                 expression_reverse,
                 reading_reverse,
-                def_tags.map(|s| s.to_string()),
+                def_tags.map(|s| s.into_string()),
                 None, // tags field is not in TermEntryItem
-                rules.to_string(),
+                rules.into_string(),
                 score,
-                structured_content.into_iter().map(|sc| sc.into()).collect(),
+                glossary.into_iter().map(|g| g.0).collect(),
                 Some(sequence),
-                Some(term_tags.to_string()),
+                Some(term_tags.into_string()),
                 dict_name.to_owned(),
-                outpath.clone().to_string_lossy().to_string(),
+                String::new(),
             )
         })
-        .collect();
-    Ok(terms)
+        .collect())
 }
 
-fn rev_str(expression: &str) -> String {
-    expression.chars().rev().collect()
-}
-
-/****************** Helper Functions ******************/
-
-// This function is crazy fast
-fn read_dir_helper<P: AsRef<Path>>(
-    path: P,
-    index: &mut PathBuf,
-    tag_banks: &mut Vec<PathBuf>,
-    kanji_meta_banks: &mut Vec<PathBuf>,
-    kanji_banks: &mut Vec<PathBuf>,
-    term_meta_banks: &mut Vec<PathBuf>,
-    term_banks: &mut Vec<PathBuf>,
-) -> Result<(), io::Error> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            read_dir_helper(
-                &path,
-                index,
-                tag_banks,
-                kanji_meta_banks,
-                kanji_banks,
-                term_meta_banks,
-                term_banks,
-            )?;
-        } else {
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-            if file_name.contains("term_bank") {
-                term_banks.push(path);
-            } else if file_name.contains("index.json") {
-                *index = path;
-            } else if file_name.contains("term_meta_bank") {
-                term_meta_banks.push(path);
-            } else if file_name.contains("kanji_meta_bank") {
-                kanji_meta_banks.push(path);
-            } else if file_name.contains("kanji_bank") {
-                kanji_banks.push(path);
-            } else if file_name.contains("tag_bank") {
-                tag_banks.push(path);
-            }
-        }
+#[inline]
+fn rev_str(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
     }
-    Ok(())
+    if s.is_ascii() {
+        let mut bytes: Vec<u8> = s.as_bytes().to_vec();
+        bytes.reverse();
+        // Safety: reversing ASCII bytes preserves valid UTF-8.
+        return unsafe { String::from_utf8_unchecked(bytes) };
+    }
+    s.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn test_kanji_bank_6_element_deserialization() {
+        let raw = r#"[["亜","ア","つ.ぐ","",["Asia, rank next"],{"ucs":"4e9c"}]]"#.as_bytes();
+        let kanji = convert_kanji_bank_bytes(
+            raw.to_vec(),
+            Path::new("kanji_bank_1.json"),
+            "KANJIDIC",
+        )
+        .expect("6-element kanji bank entry must deserialize");
+        assert_eq!(kanji.len(), 1);
+        assert_eq!(kanji[0].character, "亜");
+        assert_eq!(kanji[0].onyomi.as_deref(), Some("ア"));
+        assert_eq!(kanji[0].kunyomi.as_deref(), Some("つ.ぐ"));
+        assert_eq!(kanji[0].tags, None);
+        assert_eq!(kanji[0].meanings, vec!["Asia, rank next"]);
+        assert_eq!(kanji[0].dictionary.as_deref(), Some("KANJIDIC"));
+    }
+
+    #[test]
+    fn test_is_ignored_archive_entry() {
+        assert!(is_ignored_archive_entry("__MACOSX/._tag_bank_1.json"));
+        assert!(is_ignored_archive_entry("dict/__MACOSX/foo.json"));
+        assert!(is_ignored_archive_entry("._index.json"));
+        assert!(is_ignored_archive_entry("nested/._term_bank_1.json"));
+        assert!(!is_ignored_archive_entry("term_bank_1.json"));
+        assert!(!is_ignored_archive_entry("dict/kanji_bank_1.json"));
+    }
+
+    #[test]
+    fn test_zip_ignores_macosx_metadata_and_streams_batches() {
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("dict_with_macosx.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        // AppleDouble junk files that caused failures in real archives.
+        zip.start_file("__MACOSX/._index.json", options).unwrap();
+        zip.write_all(b"\x00\x05\x16\x07Mac OS X").unwrap();
+        zip.start_file("__MACOSX/._tag_bank_1.json", options).unwrap();
+        zip.write_all(b"\x00\x05\x16\x07junk").unwrap();
+        zip.start_file("._kanji_bank_1.json", options).unwrap();
+        zip.write_all(b"\x00\x05\x16\x07junk").unwrap();
+
+        // Valid dictionary files (including 6-element kanji_bank and structured-content term_bank).
+        zip.start_file("index.json", options).unwrap();
+        zip.write_all(br#"{"title":"TestDict","format":3,"revision":"1"}"#).unwrap();
+
+        zip.start_file("tag_bank_1.json", options).unwrap();
+        zip.write_all(br#"[["n","partOfSpeech",0,"noun",0]]"#).unwrap();
+
+        zip.start_file("kanji_bank_1.json", options).unwrap();
+        zip.write_all(r#"[["亜","ア","","",["Asia"],{"ucs":"4e9c"}]]"#.as_bytes()).unwrap();
+
+        zip.start_file("kanji_meta_bank_1.json", options).unwrap();
+        zip.write_all(r#"[["亜","freq",10]]"#.as_bytes()).unwrap();
+
+        zip.start_file("term_meta_bank_1.json", options).unwrap();
+        zip.write_all(r#"[["猫","freq",42]]"#.as_bytes()).unwrap();
+
+        zip.start_file("term_bank_1.json", options).unwrap();
+        zip.write_all(
+            r#"[["猫","ねこ","n","",100,[{"type":"structured-content","content":"cat"}],1,""]]"#
+                .as_bytes(),
+        )
+        .unwrap();
+
+        zip.finish().unwrap();
+
+        let collected = import_dictionary(&zip_path).expect("import_dictionary must succeed");
+        assert_eq!(collected.summary.title, "TestDict");
+        assert_eq!(collected.tag_list.len(), 1);
+        assert_eq!(collected.kanji_list.len(), 1);
+        assert_eq!(collected.kanji_meta_list.len(), 1);
+        assert_eq!(collected.term_meta_list.len(), 1);
+        assert_eq!(collected.term_list.len(), 1);
+
+        let streamed_terms = AtomicUsize::new(0);
+        let streamed_kanji = AtomicUsize::new(0);
+        let summary = import_dictionary_streaming(&zip_path, |batch| {
+            match batch {
+                ImportBatch::Terms(t) => {
+                    streamed_terms.fetch_add(t.len(), Ordering::Relaxed);
+                }
+                ImportBatch::Kanji(k) => {
+                    streamed_kanji.fetch_add(k.len(), Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .expect("import_dictionary_streaming must succeed");
+        assert_eq!(summary.title, "TestDict");
+        assert_eq!(streamed_terms.load(Ordering::Relaxed), 1);
+        assert_eq!(streamed_kanji.load(Ordering::Relaxed), 1);
+    }
 }

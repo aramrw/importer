@@ -133,17 +133,36 @@ pub struct YomichanIndexFile {
     pub tag_meta: Option<IndexMap<String, IndexTag>>,
 }
 impl YomichanIndexFile {
+    /// Parses `index.json` bytes directly in memory (stripping UTF-8 BOM if present).
+    pub fn convert_index_bytes(
+        index_bytes: &[u8],
+        outpath: std::path::PathBuf,
+    ) -> Result<YomichanIndexFile, ImportError> {
+        let json_bytes = if index_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            &index_bytes[3..]
+        } else {
+            index_bytes
+        };
+
+        let index: YomichanIndexFile =
+            serde_json::from_slice(json_bytes).map_err(|e| DictionaryFileError::File {
+                outpath,
+                reason: format!("JSON deserialization failed: {}", e),
+            })?;
+
+        Ok(index)
+    }
+
     /// Converts an index file to a `YomichanIndexFile` struct.
     pub fn convert_index_file(
         outpath: std::path::PathBuf,
     ) -> Result<YomichanIndexFile, ImportError> {
-        let index_str =
-            std::fs::read_to_string(&outpath).map_err(|e| DictionaryFileError::File {
-                outpath,
+        let index_bytes =
+            std::fs::read(&outpath).map_err(|e| DictionaryFileError::File {
+                outpath: outpath.clone(),
                 reason: e.to_string(),
             })?;
-        let index: YomichanIndexFile = serde_json::from_str(&index_str)?;
-        Ok(index)
+        Self::convert_index_bytes(&index_bytes, outpath)
     }
 }
 
@@ -305,7 +324,7 @@ impl<'de> Deserialize<'de> for MetaDataMatchType {
                             while let Some((k, v)) = map.next_entry::<String, Value>()? {
                                 buffered.insert(k, v);
                             }
-                            return serde_json::from_value(Value::Object(buffered))
+                            return parse_freq_json_map(&buffered)
                                 .map(MetaDataMatchType::Frequency)
                                 .map_err(de::Error::custom);
                         }
@@ -337,6 +356,65 @@ impl<'de> Deserialize<'de> for MetaDataMatchType {
         }
 
         deserializer.deserialize_any(MetaDataVisitor)
+    }
+}
+
+fn parse_freq_object_data(obj: &serde_json::Map<String, Value>) -> Result<FreqObjectData, String> {
+    let val = obj
+        .get("value")
+        .ok_or_else(|| "frequency object missing 'value'".to_string())?;
+    let value = val
+        .as_i64()
+        .map(|x| x as i128)
+        .or_else(|| val.as_u64().map(|x| x as i128))
+        .ok_or_else(|| "frequency object 'value' must be an integer".to_string())?;
+    let display_value = match obj.get("displayValue") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("frequency object 'displayValue' must be a string".to_string()),
+    };
+    Ok(FreqObjectData {
+        value,
+        display_value,
+    })
+}
+
+fn parse_generic_freq_value(val: &Value) -> Result<GenericFreqData, String> {
+    match val {
+        Value::Number(n) => n
+            .as_i64()
+            .map(|x| x as i128)
+            .or_else(|| n.as_u64().map(|x| x as i128))
+            .map(GenericFreqData::Integer)
+            .ok_or_else(|| "invalid frequency number".to_string()),
+        Value::String(s) => Ok(GenericFreqData::String(s.clone())),
+        Value::Object(obj) => parse_freq_object_data(obj).map(GenericFreqData::Object),
+        _ => Err("unsupported frequency value type".to_string()),
+    }
+}
+
+fn parse_freq_json_map(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<TermMetaFreqDataMatchType, String> {
+    if let (Some(reading_val), Some(freq_val)) = (obj.get("reading"), obj.get("frequency")) {
+        let reading = reading_val
+            .as_str()
+            .ok_or_else(|| "frequency 'reading' must be a string".to_string())?
+            .to_string();
+        let frequency = parse_generic_freq_value(freq_val)?;
+        Ok(TermMetaFreqDataMatchType::WithReading(
+            TermMetaFreqDataWithReading { reading, frequency },
+        ))
+    } else if obj.contains_key("value") {
+        let freq_obj = parse_freq_object_data(obj)?;
+        Ok(TermMetaFreqDataMatchType::Generic(GenericFreqData::Object(
+            freq_obj,
+        )))
+    } else if let Some(freq_val) = obj.get("frequency") {
+        let frequency = parse_generic_freq_value(freq_val)?;
+        Ok(TermMetaFreqDataMatchType::Generic(frequency))
+    } else {
+        Err("Unknown frequency map format".to_string())
     }
 }
 
@@ -567,5 +645,40 @@ pub mod dictionary_data_util {
             return Ok(());
         };
         Err(e)
+    }
+}
+
+#[cfg(test)]
+mod term_meta_tests {
+    use super::*;
+
+    #[test]
+    fn test_deserialize_yzk_and_leipzig_frequency_formats() {
+        let json = r#"[
+            ["sein", "freq", {"reading": "sein", "frequency": 1}],
+            ["und", "freq", {"value": 3, "displayValue": "3 (417350)"}]
+        ]"#;
+        let entries: Vec<TermMeta> = serde_json::from_str(json).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].expression, "sein");
+        assert_eq!(
+            entries[0].data,
+            MetaDataMatchType::Frequency(TermMetaFreqDataMatchType::WithReading(
+                TermMetaFreqDataWithReading {
+                    reading: "sein".to_string(),
+                    frequency: GenericFreqData::Integer(1),
+                }
+            ))
+        );
+        assert_eq!(entries[1].expression, "und");
+        assert_eq!(
+            entries[1].data,
+            MetaDataMatchType::Frequency(TermMetaFreqDataMatchType::Generic(
+                GenericFreqData::Object(FreqObjectData {
+                    value: 3,
+                    display_value: Some("3 (417350)".to_string()),
+                })
+            ))
+        );
     }
 }
