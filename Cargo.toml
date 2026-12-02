@@ -4,6 +4,7 @@ version = "0.0.2"
 edition = "2024"
 description = "A Yomichan/Yomitan dictionary deserializer"
 repository = "https://github.com/aramrw/importer"
+readme = "README.md"
 license = "MIT"
 exclude = ["dictionaries", "docs", "tests", ".todos.md"]
 

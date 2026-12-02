@@ -401,12 +401,18 @@ struct KanjiBankItem(
     Option<IndexMap<String, String>>,
 );
 
-/// A parsed batch of dictionary items emitted while streaming an archive.
+/// A parsed batch of dictionary items emitted while streaming an archive via
+/// [`import_dictionary_streaming`].
 pub enum ImportBatch {
+    /// Parsed term definition entries from a `term_bank_*.json` file.
     Terms(Vec<DatabaseTermEntryTuple>),
+    /// Parsed term metadata (frequency, pitch accent, IPA) from a `term_meta_bank_*.json` file.
     TermMeta(Vec<DatabaseMetaMatchType>),
+    /// Parsed kanji entries from a `kanji_bank_*.json` file.
     Kanji(Vec<DatabaseKanjiEntry>),
+    /// Parsed kanji metadata from a `kanji_meta_bank_*.json` file.
     KanjiMeta(Vec<DatabaseMetaFrequency>),
+    /// Parsed tag definitions from a `tag_bank_*.json` file or `index.json`.
     Tags(Vec<DatabaseTag>),
 }
 
@@ -650,7 +656,10 @@ fn collect_dir_sources_recursive(
     Ok(())
 }
 
-/// Imports a Yomichan dictionary from a zip or folder.
+/// Imports an entire Yomichan/Yomitan dictionary from a `.zip` archive or extracted directory
+/// into memory as [`DatabaseDictionaryData`].
+///
+/// For large dictionaries where lower peak memory is preferred, use [`import_dictionary_streaming`].
 pub fn import_dictionary<P: AsRef<Path>>(path: P) -> Result<DatabaseDictionaryData, ImportError> {
     let path = path.as_ref();
     #[cfg(feature = "trace")]
@@ -671,7 +680,10 @@ pub fn import_dictionary<P: AsRef<Path>>(path: P) -> Result<DatabaseDictionaryDa
     }
 }
 
-/// Streams parsed dictionary batches directly to `on_batch` as parallel bank workers finish.
+/// Streams parsed [`ImportBatch`] chunks from a `.zip` archive or extracted directory directly
+/// to `on_batch` as bank workers finish, returning the validated [`DictionarySummary`].
+///
+/// `on_batch` may be invoked concurrently when the `rayon` feature is enabled.
 pub fn import_dictionary_streaming<P, F>(path: P, on_batch: F) -> Result<DictionarySummary, ImportError>
 where
     P: AsRef<Path>,
