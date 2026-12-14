@@ -211,7 +211,7 @@ pub struct DictionaryDataTag {
 
 /// Yomichan-like term model.
 ///
-/// Related: [`TermGlossaryContent`]
+/// Related: [`crate::structured_content::TermGlossaryContent`]
 // #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 // pub struct TermV3 {
 //     pub expression: String,
