@@ -1,4 +1,4 @@
-# [yomichan_importer](https://crates.io/crates/yomichan_importer) ![Crates.io](https://img.shields.io/crates/v/yomichan_importer.svg)
+# [yomichan_importer](https://crates.io/crates/yomichan_importer) [![Crates.io](https://img.shields.io/crates/v/yomichan_importer.svg)](https://crates.io/crates/yomichan_importer)
 
 A fast pure-Rust Yomichan/Yomitan dictionary archive deserializer (`.zip` or extracted folder).
 
