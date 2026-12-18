@@ -55,7 +55,8 @@ pub mod dictionary_data;
 pub mod dictionary_database;
 pub mod dictionary_importer;
 pub mod errors;
-pub mod test;
+#[cfg(test)]
+mod test;
 // pub mod ptr;
 pub mod structured_content;
 // pub mod test_utils;

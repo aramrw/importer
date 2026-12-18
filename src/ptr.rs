@@ -9,9 +9,9 @@ use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, RawRwLock, RwLock};
 use serde::{Deserialize, Serialize};
 
 /// A type alias for a read guard of a `Ptr`.
-pub type PtrRGaurd<T> = ArcRwLockReadGuard<RawRwLock, T>;
+pub type PtrRGuard<T> = ArcRwLockReadGuard<RawRwLock, T>;
 /// A type alias for a write guard of a `Ptr`.
-pub type PtrWGaurd<T> = ArcRwLockWriteGuard<RawRwLock, T>;
+pub type PtrWGuard<T> = ArcRwLockWriteGuard<RawRwLock, T>;
 /// Simple abstraction over [parking_lot::RwLock]
 #[derive(Deref, DerefMut)]
 pub struct Ptr<T>(Arc<RwLock<T>>);

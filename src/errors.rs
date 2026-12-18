@@ -99,7 +99,7 @@ pub enum TagBankFileError {
 pub enum ImportError {
     /// The dictionary already exists.
     #[error(
-        "cannot import {0} as it is already installed\n[help]: if you are attempting to update it, first call `Yomichan::delete_dictionaries(&self, names: &[&{0}])`, and try importing again"
+        "cannot import {0} as it is already installed\n[help]: if you are attempting to update it, first call `Yomichan::remove_dictionary(\"{0}\")`, and try importing again"
     )]
     DictionaryAlreadyExists(String),
     /// A dictionary file error.

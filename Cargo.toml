@@ -11,25 +11,24 @@ exclude = ["dictionaries", "docs", "tests", ".todos.md"]
 [dependencies]
 serde = { version = "1.0", features = ["rc"] }
 serde_json = "1.0"
-thiserror = "=2.0.12"
+thiserror = "2.0.12"
 tempfile = "3.10.1"
-chrono = { version = "=0.4.38", features = ["serde"] }
+chrono = { version = "0.4.38", features = ["serde"] }
 rayon = { version =  "1.10.0", optional = true }
-uuid = { version = "=1.10.0", features = ["v4", "v7", "fast-rng"] }
+uuid = { version = "1.10.0", features = ["v4", "v7", "fast-rng"] }
 derive_more = { version = "1.0.0", features = ["debug", "from", "deref", "deref_mut"] }
 indexmap = { version = "2.7.1", features = ["serde"] }
-fancy-regex = "=0.14.0"
-getset = "=0.1.6"
-serde_with = "=3.13.0"
-url = "=2.5.4"
-better_default = "=1.0.5"
+fancy-regex = "0.14.0"
+getset = "0.1.6"
+serde_with = "3.13.0"
+url = "2.5.4"
+better_default = "1.0.5"
 parking_lot = { version = "0.12.4", features = ["arc_lock", "serde", "send_guard"] }
 derivative = { version = "2.2.0", features = ["use_core"] }
 compact_str = { version = "0.9", features = ["serde"] }
 memchr = "2.7"
 tracing = { version = "0.1.41", optional = true }
 simd-json = { version = "0.15.1", optional = true }
-tracing-subscriber = "0.3.19"
 tinyzip = "0.4.0"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 
@@ -46,7 +45,7 @@ flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 # unicode-normalization = "=0.1.24"
 # serde-untagged = "=0.1.6"
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 pprof = { version = "0.13", features = ["flamegraph"] }
 
 [dev-dependencies]
